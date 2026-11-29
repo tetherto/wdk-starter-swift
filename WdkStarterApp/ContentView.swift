@@ -1,6 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
-import WdkCore
+import WdkWorklet
 
 // MARK: - Navigation
 
