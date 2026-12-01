@@ -13,6 +13,7 @@ This is the starter for the `1.0.0-beta` line of wdk-core-swift. The starter for
 - **XcodeGen** on your `PATH`: `brew install xcodegen`
 - **Node.js** 22.21+ or 24.9+ with npm, and **git**
 - The app runs on iOS 16 or newer. `WdkCore` itself needs iOS 15.
+- To run on a device with V8: a paid Apple Developer team and one manual step in Xcode, see [Running on a device](#running-on-a-device). Simulators need neither.
 
 ## Quick Start
 
@@ -77,9 +78,29 @@ The engine is `options.engine` in `wdk.config.js`. Change it and run `xcodegen g
 - `'v8'` is the default and the supported engine.
 - `'javascriptcore'` is **experimental**. The app builds with it, and its simulator build is about 48 MB smaller. In our one run on the iOS 26.3 simulator it answered the first call and then crashed inside the system's JavaScriptCore (`JSC::JSRopeString::resolveToBuffer`) about a second after launch. No wallet flow has been completed on it.
 
+## Running on a device
+
+The project has no signing settings. In Xcode, select the target, open Signing & Capabilities and choose your team.
+
+With V8 the app needs one more thing there: **+ Capability > Extended Virtual Addressing**. This is the entitlement `com.apple.developer.kernel.extended-virtual-addressing`. Without it the app ends at the first WDK call on a device, with this message in the console:
+
+```
+Fatal process out of memory: Failed to reserve virtual memory for process-wide V8 pointer compression cage
+```
+
+V8 reserves more address space when it starts than iOS gives an app by default, see the README of [chromium-prebuilds](https://github.com/holepunchto/chromium-prebuilds), which the V8 of Bare Kit comes from. A simulator is not affected.
+
+Good to know:
+
+- Xcode offers this capability only for a paid Apple Developer team. With a free personal team it is not in the list, and V8 cannot run on a device.
+- It is not in `project.yml` for that reason: with the entitlement there, the default setup could not be signed with a free team.
+- `xcodegen generate` writes the project and the entitlements file again, so the team and the capability have to be set again after it.
+- `'javascriptcore'` does not use V8 and does not need the capability. It is experimental, see above.
+
 ## Known limitations
 
 - **V8 only**, see above.
+- **On a device, V8 needs a capability that a free team cannot use**, see [Running on a device](#running-on-a-device).
 - **Apple silicon only.** `wdk.config.js` asks for the `ios-x64-simulator` slices and the addons have them, but an x86_64 simulator build does not link on bare-kit-swift 2.5.0.
 - **A stopped worklet leaves one parked thread behind**, and about 0.2 to 0.3 MB of memory. This matters only for an app that stops and starts worklets many times; this app keeps one.
 - **`initializeWDK` can succeed on a worklet that is about to stop.** If a `shutdown()` or a worklet failure overlaps it, the call can still return without an error. The next call then finds no wallet, and the app opens it again as described above.
