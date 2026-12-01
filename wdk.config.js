@@ -14,8 +14,8 @@ module.exports = {
     bitcoin: { package: '@tetherto/wdk-wallet-btc' }
   },
   options: {
-    // 'v8' is the supported engine. 'javascriptcore' is experimental: the app builds with it
-    // and has crashed inside JavaScriptCore on the iOS 26.3 simulator (see README.md).
+    // 'v8' and 'javascriptcore' are the supported engines: the app builds with both
+    // JSC has crashed inside JavaScriptCore on the iOS 26.3.2 simulator (see README.md for further recomendations).
     engine: 'v8',
     targets: ['ios-arm64', 'ios-arm64-simulator', 'ios-x64-simulator']
   }
