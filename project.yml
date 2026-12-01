@@ -14,14 +14,24 @@ packages:
   # Written by the preGenCommand below. Its module WdkWorklet brings WdkCore and BareKit.
   WdkWorklet:
     path: wdk-worklet
-  # A sibling checkout of wdk-core-swift, used as it is. No target links it: it is listed
-  # so that this checkout replaces the wdk-core-swift release that wdk-worklet names.
+  # No target links the two packages below: they are listed to fix the versions that
+  # wdk-worklet takes.
+  # wdk-core-swift, from the same branch as the preGenCommand below until 1.0.0-beta.1 is
+  # tagged. With the tag, this entry goes and the two refs of the preGenCommand name it.
   WdkCore:
-    path: ../wdk-core-swift
+    url: https://github.com/tetherto/wdk-core-swift
+    branch: feat/bare-stow-core
+  # The bare-kit-swift release the app is tested with.
+  BareKit:
+    url: https://github.com/holepunchto/bare-kit-swift
+    exactVersion: 2.5.0
 
 options:
-  # Generates wdk-worklet from wdk.config.js. The toolchain it installs is kept in .wdk/.
-  preGenCommand: ../wdk-core-swift/js/scripts/bootstrap-app.sh --app-root .
+  # Generates wdk-worklet from wdk.config.js with the scripts of wdk-core-swift, which it
+  # keeps as a clone in .wdk-core-swift/. The toolchain they install is kept in .wdk/.
+  preGenCommand: |
+    [ -d .wdk-core-swift/.git ] || git clone --quiet --branch feat/bare-stow-core https://github.com/tetherto/wdk-core-swift .wdk-core-swift
+    .wdk-core-swift/js/scripts/bootstrap-app.sh --app-root . --core-ref feat/bare-stow-core
 
 targets:
   wdk-starter-swift:

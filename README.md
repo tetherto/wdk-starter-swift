@@ -1,15 +1,18 @@
 # WDK Starter Swift
 
-An iOS example for WDK (Wallet Development Kit) by Tether, demonstrating [WDK Swift Core](https://github.com/tetherto/wdk-core-swift) integration.
+An iOS example for WDK (Wallet Development Kit) by Tether. It shows how an app uses [WDK Swift Core](https://github.com/tetherto/wdk-core-swift) (`WdkCore`): create or import a wallet, read addresses and balances, sign and verify a message, and send a transaction, on Ethereum Sepolia and Bitcoin testnet.
 
 For the broader WDK ecosystem, see the [WDK documentation](https://docs.wdk.tether.io/).
 
-## Prerequisites
+This is the starter for the `1.0.0-beta` line of wdk-core-swift. The starter for the 0.9 line is the tag [`v0.9.0`](https://github.com/tetherto/wdk-starter-swift/tree/v0.9.0).
 
-- **macOS** 14.0+
-- **Xcode** 15.3+
+## Requirements
+
+- A Mac with Apple silicon. Intel simulators are not supported yet, see [Known limitations](#known-limitations).
+- **Xcode** 16.3 or newer. Developed and tested on Xcode 27.1.
 - **XcodeGen** on your `PATH`: `brew install xcodegen`
 - **Node.js** 22.21+ or 24.9+ with npm, and **git**
+- The app runs on iOS 16 or newer. `WdkCore` itself needs iOS 15.
 
 ## Quick Start
 
@@ -24,58 +27,86 @@ The project can also be built without the Xcode IDE, with `xcodebuild` for a sim
 
 ## What `xcodegen generate` does
 
-Besides the Swift code, the app needs three things that are not in this repository. `xcodegen generate` builds them before it writes the Xcode project:
+The JavaScript side of the WDK runs in a worklet, which the app gets as a Swift package: `wdk-worklet`. That package is not in this repository. `xcodegen generate` generates it from `wdk.config.js` before it writes the Xcode project:
 
-| Output | Location |
+| Step | Result |
 | --- | --- |
-| The worklet bundle (the WDK JavaScript code) | `wdk-worklet.mobile.bundle` |
-| The native addon frameworks and their XcodeGen list | `addons/` |
-| The BareKit runtime, V8 engine | `frameworks/BareKit.xcframework` |
+| Clones wdk-core-swift at the ref named in `project.yml` | `.wdk-core-swift/` |
+| Installs the JavaScript toolchain of that ref (about 240 MB) | `.wdk/` |
+| Generates the Swift package: the worklet bundle, the code that starts it, and the native addons as XCFrameworks (about 20 MB) | `wdk-worklet/` |
+| Writes the Xcode project, which links the product `WdkWorklet` | `wdk-starter-swift.xcodeproj` |
 
-They are built by the JavaScript workspace of [wdk-core-swift](https://github.com/tetherto/wdk-core-swift), at the same revision as the `WdkCore` Swift package named in `project.yml`. For that, `xcodegen generate` keeps a clone of wdk-core-swift in `.wdk-core-swift/`. All of these paths are git-ignored.
+All four are git-ignored. `WdkWorklet` brings `WdkCore` and BareKit with it: there is nothing to download or embed by hand.
 
-The first run needs a network connection. It installs the pinned JavaScript packages and downloads the BareKit release archive (about 400 MB), which is cached in `~/Library/Caches/wdk-core-swift`. Later runs take well under a second and work offline, because nothing is rebuilt while `wdk.config.js` and the wdk-core-swift revision are unchanged.
+The first run needs a network connection and takes about half a minute. Later runs take a tenth of a second and work offline, because nothing is generated again while `wdk.config.js` and the wdk-core-swift ref are unchanged.
 
 Good to know:
 
-- Run plain `xcodegen generate` from the repository root. It is the only supported invocation: the project is generated in two passes, and options such as `--spec`, `--project` or `--use-cache` do not reach the second pass.
-- `WDK_REFRESH=1 xcodegen generate` rebuilds everything even if nothing changed. If `project.yml` names a branch instead of a version, it also moves the wdk-core-swift clone to the newest commit of that branch; a plain run keeps the commit it already has.
-- `git clean -fdx` is the full reset. It removes every generated file, including the Xcode project and the clone, so the next `xcodegen generate` starts from scratch.
-- A failed run never writes a new or incomplete Xcode project. Fix the reported error and run it again.
-- To move to another wdk-core-swift release, change `exactVersion` in `project.yml` and run `xcodegen generate` again. The clone switches to that tag and Xcode resolves the same version.
+- `WDK_REFRESH=1 xcodegen generate` generates everything again. While `project.yml` names a branch, it also moves the clone to the newest commit of that branch.
+- `git clean -fdx` is the full reset. It removes every generated file, so the next `xcodegen generate` starts from scratch.
+- The wallet packages (`@tetherto/wdk`, `@tetherto/wdk-wallet-evm`, `@tetherto/wdk-wallet-btc`) are installed at their latest version when `.wdk/` is created. The worklet, the bundler and the runtime are pinned by wdk-core-swift.
+
+### The versions
+
+`project.yml` fixes two versions:
+
+- **wdk-core-swift.** Until `1.0.0-beta.1` is tagged it is the branch `feat/bare-stow-core`, named three times: in the `WdkCore` entry under `packages` and twice in the `preGenCommand`. With the tag, the `WdkCore` entry goes and the `preGenCommand` names the tag.
+- **bare-kit-swift** 2.5.0, the release the app is tested with.
 
 ## Networks
 
-`wdk.config.js` lists the wallet packages that go into the worklet bundle. Its network names are the names the app passes to `WdkCore`, see `wdkConfig` in `WdkStarterApp/ContentView.swift`: `sepolia` (Ethereum Sepolia) and `bitcoin` (Bitcoin testnet4). To add or change a network, edit both places and run `xcodegen generate` again.
+`wdk.config.js` lists the wallet packages that go into the worklet. Its network names are the names the app passes to `WdkCore`, see `wdkConfig` in `WdkStarterApp/ContentView.swift`: `sepolia` (Ethereum Sepolia) and `bitcoin` (Bitcoin testnet4). To add or change a network, edit both places and run `xcodegen generate` again.
 
-## Client lifecycle
+## How the app uses WdkCore
 
-The app keeps one `WdkCore` client for the whole process, see `WalletViewModel` in `WdkStarterApp/ContentView.swift`.
+All of it is in `WalletViewModel`, in `WdkStarterApp/ContentView.swift`.
 
-- **Changing wallet.** "Delete wallet" calls `dispose()` and keeps the client. The next create or import calls `initializeWDK` on that same client. If that `dispose()` fails, delete falls back to the reset below.
-- **Resetting a stuck client.** A client is stuck when a call never returns, or when it throws on every call. `resetClient()` then drops it without awaiting anything on it, because its `dispose()` could hang too, and the next action makes a new client. It still sends a `dispose()` to the dropped client, which wipes the old wallet if that client is only slow. If the client is truly stuck, that `dispose()` never runs and the old wallet stays loaded until the app is restarted. "Reset" appears on the loading overlay after 10 seconds, and "Reset WDK client" appears on the welcome screen after a create, import or delete has failed.
-
-Reset is a recovery path, not part of the normal flow. The worklet of the dropped client is never torn down: it stays in memory until the app is restarted, about 35 MB on iOS. Under JavaScriptCore on iOS 26.3.1, a second live worklet has also coincided with crashes.
+- **One client.** The app keeps one `WdkCore` for the whole process. The worklet starts with the first call. "Delete wallet" calls `dispose()`, which unloads the wallet and keeps the worklet for the next create or import.
+- **Deadlines.** Reads wait 30 seconds for their answer: addresses, balances, fee quotes, sign and verify. A read that times out shows "timed out" and leaves the worklet and the wallet as they are. To see one without a slow network, launch the app with `WDK_READ_TIMEOUT=0` in its environment.
+- **Sending.** A send waits 120 seconds. When no answer comes, because of that deadline or because the worklet stopped, the transaction can still have gone out. The app then shows "Not confirmed: check the account before sending again" and does not send it a second time.
+- **A call that does not return.** `initializeWDK` and `dispose()` have no deadline. After ten seconds the loading overlay offers "Cancel", which calls `shutdown()`: the worklet stops and every call that waits for it throws.
+- **After a worklet failure.** When the worklet stops, `WdkCore` starts a new one with the next call, and a new worklet has no wallet. The app then calls `initializeWDK` again with the encrypted seed it kept, and repeats the call: see `onOpenWallet`. The user stays on the same screen and the app is not restarted. To watch it, long-press the "Testnet" badge on the Home screen of a debug build: it stops the worklet. The app keeps the encryption key and the encrypted seed in memory for this; a real app keeps them in the Keychain.
+- **Cancellation.** Opening the Send screen asks for fee quotes. A new request cancels the ones still in flight, and so does deleting the wallet.
+- **Errors.** The app shows what kind of error it got, from the `name`, the `reason` and the `code` that `WDKError` carries, for example "TransactionError: INSUFFICIENT_BALANCE". It does not read the message text. The whole error is printed to the console.
+- **Recipient.** The Send form accepts only what has the form of an address of the selected network, see `RecipientAddress.swift`. The wallets in the worklet check the checksum when they build the transaction. The form is checked first because on Sepolia any other text is taken for an ENS name.
 
 ## JavaScript engine
 
-The app runs the worklet on BareKit 2.x with the V8 engine, the default and the combination wdk-core-swift is tested with. JavaScriptCore is available but discouraged because of a known intermittent crash on iOS 26; see the [engine notes of wdk-core-swift](https://github.com/tetherto/wdk-core-swift/blob/v0.9.0/js/README.md#javascriptcore). To use it, change `--engine v8` to `--engine javascriptcore` in the `preGenCommand` of `project.yml` and run `xcodegen generate` again.
+The engine is `options.engine` in `wdk.config.js`. Change it and run `xcodegen generate` again.
+
+- `'v8'` is the default and the supported engine.
+- `'javascriptcore'` is **experimental**. The app builds with it, and its simulator build is about 48 MB smaller. In our one run on the iOS 26.3 simulator it answered the first call and then crashed inside the system's JavaScriptCore (`JSC::JSRopeString::resolveToBuffer`) about a second after launch. No wallet flow has been completed on it.
 
 ## Known limitations
 
-The app is pinned to wdk-core-swift 0.9.0 and shares its [known limitations](https://github.com/tetherto/wdk-core-swift/blob/v0.9.0/README.md#known-limitations). The one that shapes this app: a `WdkCore` instance is never torn down, which is why the app keeps one client for the whole process, see "Client lifecycle" above.
+- **V8 only**, see above.
+- **Apple silicon only.** `wdk.config.js` asks for the `ios-x64-simulator` slices and the addons have them, but an x86_64 simulator build does not link on bare-kit-swift 2.5.0.
+- **A stopped worklet leaves one parked thread behind**, and about 0.2 to 0.3 MB of memory. This matters only for an app that stops and starts worklets many times; this app keeps one.
+- **`initializeWDK` can succeed on a worklet that is about to stop.** If a `shutdown()` or a worklet failure overlaps it, the call can still return without an error. The next call then finds no wallet, and the app opens it again as described above.
+- More in the [known limitations of wdk-core-swift](https://github.com/tetherto/wdk-core-swift#known-limitations).
+
+## Coming from 0.9.0
+
+A checkout that was built on the 0.9 line holds generated files of the old setup, and its `.wdk-core-swift/` clone makes `xcodegen generate` stop with `--platform must be ios or macos`. Remove them once:
+
+```bash
+rm -rf .wdk-core-swift addons frameworks wdk-worklet.mobile.bundle
+```
 
 ## Using a local wdk-core-swift checkout
 
-To work on the app and on wdk-core-swift together, point the package in `project.yml` at your checkout instead of the repository URL:
+To work on the app and on wdk-core-swift together, point `project.yml` at your checkout:
 
 ```yaml
 packages:
   WdkCore:
     path: ../wdk-core-swift
+
+options:
+  preGenCommand: ../wdk-core-swift/js/scripts/bootstrap-app.sh --app-root .
 ```
 
-`xcodegen generate` then uses that checkout as it is, for the Swift package and for the worklet build, and does not create `.wdk-core-swift/`.
+`xcodegen generate` then uses that checkout as it is, for the Swift package and for the scripts, and does not create `.wdk-core-swift/`.
 
 ## License
 
