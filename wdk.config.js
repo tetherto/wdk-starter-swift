@@ -15,7 +15,7 @@ module.exports = {
   },
   options: {
     // 'v8' and 'javascriptcore' are the supported engines: the app builds with both
-    // JSC has crashed inside JavaScriptCore on the iOS 26.3.2 simulator (see README.md for further recomendations).
+    // JSC has crashed inside JavaScriptCore on the iOS 26.3.1 simulator (see README.md for further recommendations).
     engine: 'v8',
     targets: ['ios-arm64', 'ios-arm64-simulator', 'ios-x64-simulator']
   }
