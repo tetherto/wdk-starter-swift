@@ -13,7 +13,7 @@ This is the starter for the `1.0.0-beta` line of wdk-core-swift. The starter for
 - **XcodeGen** on your `PATH`: `brew install xcodegen`
 - **Node.js** 22.21+ or 24.9+ with npm, and **git**
 - The app runs on iOS 16 or newer. `WdkCore` itself needs iOS 15.
-- To run on a device with V8: a paid Apple Developer team and one manual step in Xcode, see [Running on a device](#running-on-a-device). Simulators need neither.
+- To run on a device: a paid Apple Developer team and one manual step in Xcode for V8, or the JavaScriptCore engine with any team. See [Running on a device](#running-on-a-device). Simulators need neither.
 
 ## Quick Start
 
@@ -75,8 +75,24 @@ All of it is in `WalletViewModel`, in `WdkStarterApp/ContentView.swift`.
 
 The engine is `options.engine` in `wdk.config.js`. Change it and run `xcodegen generate` again.
 
-- `'v8'` is the default and the supported engine.
-- `'javascriptcore'` is **experimental**. The app builds with it, and its simulator build is about 48 MB smaller. In our one run on the iOS 26.3 simulator it answered the first call and then crashed inside the system's JavaScriptCore (`JSC::JSRopeString::resolveToBuffer`) about a second after launch. No wallet flow has been completed on it.
+- `'v8'` is the default. On a device it needs the Extended Virtual Addressing capability, which only a paid Apple Developer team can enable.
+- `'javascriptcore'` is the JavaScript engine of the system. It needs no capability, so it is the recommended engine when your team is a free personal team.
+
+What you trade:
+
+| | `'v8'` | `'javascriptcore'` |
+| --- | --- | --- |
+| On a device | needs Extended Virtual Addressing, so a paid team | any team |
+| App size, debug build | 65 MB for a simulator, 38 MB for a device | 19 MB for a simulator, 13 MB for a device |
+| First call, with the start of the worklet | 0.9 to 1.1 s | 0.3 to 0.7 s in a simulator; 1.9 to 2.1 s with the JIT off |
+| Creating one more wallet | 0.7 s | 0.05 to 0.07 s in a simulator; 1.7 to 1.8 s with the JIT off |
+| iOS 26.3.1 simulator | runs | can crash at launch, see below |
+
+**Speed depends on where the app runs.** The times above are from the iOS 26.5 simulator. In a simulator JavaScriptCore compiles JavaScript to machine code (its JIT) and is the faster engine. On a device iOS does not give that to the JavaScriptCore of an app. We have no timing from a device for either engine. The closest we can measure is a simulator run with the JIT switched off (`SIMCTL_CHILD_JSC_useJIT=false`): there JavaScriptCore takes about twice as long as V8 for the work the worklet does itself. A call that waits for the network takes the same time with both.
+
+**What was run.** With JavaScriptCore, signed with a free team, the flows of this app passed by hand on an iPhone 15 Pro with iOS 27.2.1. On the iOS 26.5 simulator, 25 of 25 scripted runs of the wallet flow completed.
+
+**JavaScriptCore crashes on the iOS 26.3.1 simulator runtime** (23D8133). In 3 of 6 launches the app ended within a second, inside the system's JavaScriptCore, two of them in `JSC::JSRopeString::resolveToBuffer`. Safari crashed in the same function on that runtime, which points at that runtime's JavaScriptCore and not at the app. Use a simulator on iOS 26.5 or newer with this engine. A device on iOS 26.3 has not been tried.
 
 ## Running on a device
 
@@ -95,12 +111,12 @@ Good to know:
 - Xcode offers this capability only for a paid Apple Developer team. With a free personal team it is not in the list, and V8 cannot run on a device.
 - It is not in `project.yml` for that reason: with the entitlement there, the default setup could not be signed with a free team.
 - `xcodegen generate` writes the project and the entitlements file again, so the team and the capability have to be set again after it.
-- `'javascriptcore'` does not use V8 and does not need the capability. It is experimental, see above.
+- With a free team, set `engine: 'javascriptcore'`: it does not use V8 and needs no capability, see [JavaScript engine](#javascript-engine).
 
 ## Known limitations
 
-- **V8 only**, see above.
-- **On a device, V8 needs a capability that a free team cannot use**, see [Running on a device](#running-on-a-device).
+- **JavaScriptCore crashes on the iOS 26.3.1 simulator runtime**, see [JavaScript engine](#javascript-engine).
+- **On a device, V8 needs a capability that a free team cannot use**, see [Running on a device](#running-on-a-device). JavaScriptCore does not.
 - **Apple silicon only.** `wdk.config.js` asks for the `ios-x64-simulator` slices and the addons have them, but an x86_64 simulator build does not link on bare-kit-swift 2.5.0.
 - **A stopped worklet leaves one parked thread behind**, and about 0.2 to 0.3 MB of memory. This matters only for an app that stops and starts worklets many times; this app keeps one.
 - **`initializeWDK` can succeed on a worklet that is about to stop.** If a `shutdown()` or a worklet failure overlaps it, the call can still return without an error. The next call then finds no wallet, and the app opens it again as described above.
