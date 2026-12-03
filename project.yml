@@ -24,7 +24,7 @@ packages:
   # The bare-kit-swift release the app is tested with.
   BareKit:
     url: https://github.com/holepunchto/bare-kit-swift
-    exactVersion: 2.5.0
+    exactVersion: 2.5.1
 
 options:
   # Generates wdk-worklet from wdk.config.js with the scripts of wdk-core-swift, which it
