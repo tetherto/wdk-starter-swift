@@ -1,6 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
-import WdkCore
+import WdkWorklet
 
 // MARK: - Navigation
 
@@ -25,6 +25,8 @@ struct PendingTx: Identifiable {
         case pending
         case completed(hash: String)
         case failed(error: String)
+        /// No answer came, so the transaction may have been sent or not.
+        case unconfirmed
     }
 
     var explorerURL: URL? {
@@ -41,6 +43,7 @@ struct PendingTx: Identifiable {
         case .pending: return "Pending..."
         case .completed: return "Confirmed"
         case .failed(let error): return "Failed: \(error)"
+        case .unconfirmed: return "Not confirmed: check the account before sending again"
         }
     }
 }
@@ -64,8 +67,6 @@ class WalletViewModel: ObservableObject {
     @Published var btcAddress: String = ""
     @Published var btcBalance: String = "0"
     @Published var isWdkInitialized: Bool = false
-    /// True once a create, import or delete has failed: the welcome screen then offers a reset.
-    @Published var clientFailed: Bool = false
 
     // Send
     @Published var sendNetwork: Network = .eth
@@ -90,11 +91,22 @@ class WalletViewModel: ObservableObject {
 
     // WDK internals
     private var client: WdkCore?
-    /// Identifies the wallet on screen. Delete and reset start a new session, and a result that
-    /// arrives for an older one is dropped, see `isCurrent(_:)`.
+    /// Identifies the wallet on screen. Delete starts a new session, and a result that arrives
+    /// for an older one is dropped, see `isCurrent(_:)`.
     private var session = 0
+    /// What `initializeWDK` takes. Kept while the wallet is open, to open it again on a new
+    /// worklet, see `onOpenWallet(_:resend:_:)`. A real app keeps them in the Keychain.
     private var encryptionKey: String = ""
     private var encryptedSeed: String = ""
+
+    /// The seconds a read waits for its answer. `WDK_READ_TIMEOUT` in the environment of the
+    /// app replaces it, to see a timeout without a slow network.
+    private static let readTimeout: TimeInterval =
+        ProcessInfo.processInfo.environment["WDK_READ_TIMEOUT"].flatMap(TimeInterval.init)
+        ?? WdkCore.defaultReadTimeout
+    /// The seconds a send waits for its answer. The core gives a send no deadline, because one
+    /// that timed out can still go out: see `mayHaveBeenSent(_:)`.
+    private static let sendTimeout: TimeInterval = 120
 
     private let wdkConfig = """
     {
@@ -149,15 +161,13 @@ class WalletViewModel: ObservableObject {
                 encryptedSeed = entropy.encryptedSeedBuffer
                 seedPhrase = mnemonic.split(separator: " ").map(String.init)
                 navigate(to: .create)
-                clientFailed = false
                 isLoading = false
                 statusText = ""
             } catch {
                 guard isCurrent(session) else { return }
-                clientFailed = true
                 isLoading = false
                 statusText = ""
-                showToast("Error: \(error.localizedDescription)")
+                showFailure("Create", error)
             }
         }
     }
@@ -172,8 +182,7 @@ class WalletViewModel: ObservableObject {
                 try await openWallet(with: getOrCreateClient())
             } catch {
                 guard isCurrent(session) else { return }
-                clientFailed = true
-                showToast("WDK init failed: \(error.localizedDescription)")
+                showFailure("WDK init", error)
             }
             guard isCurrent(session) else { return }
             isLoading = false
@@ -207,12 +216,10 @@ class WalletViewModel: ObservableObject {
         ethAddress = eth
         btcAddress = btc
         isWdkInitialized = true
-        clientFailed = false
-        // The wallet is open: the app no longer needs the seed words or the keys.
+        // The wallet is open: the app no longer needs the seed words. The key and the encrypted
+        // seed stay, to open the wallet again if the worklet is replaced.
         seedPhrase = []
         importWords = Array(repeating: "", count: 12)
-        encryptionKey = ""
-        encryptedSeed = ""
         navigate(to: .home)
     }
 
@@ -265,8 +272,7 @@ class WalletViewModel: ObservableObject {
                 try await openWallet(with: wdk)
             } catch {
                 guard isCurrent(session) else { return }
-                clientFailed = true
-                showToast("Import failed: \(error.localizedDescription)")
+                showFailure("Import", error)
             }
             guard isCurrent(session) else { return }
             isLoading = false
@@ -287,19 +293,31 @@ class WalletViewModel: ObservableObject {
         defer { if isCurrent(session) { isRefreshingBalance = false } }
 
         do {
-            let ethBal = try await wdk.getBalance(network: "sepolia")
+            let ethBal = try await onOpenWallet(wdk) {
+                try await wdk.getBalance(network: "sepolia", timeout: Self.readTimeout)
+            }
             guard isCurrent(session) else { return }
             ethBalance = ethBal
         } catch {
-            print("ETH balance fetch failed: \(error)")
+            guard isCurrent(session) else { return }
+            reportBalanceFailure("ETH", error)
         }
         do {
-            let btcBal = try await wdk.getBalance(network: "bitcoin")
+            let btcBal = try await onOpenWallet(wdk) {
+                try await wdk.getBalance(network: "bitcoin", timeout: Self.readTimeout)
+            }
             guard isCurrent(session) else { return }
             btcBalance = btcBal
         } catch {
-            print("BTC balance fetch failed: \(error)")
+            guard isCurrent(session) else { return }
+            reportBalanceFailure("BTC", error)
         }
+    }
+
+    /// A balance that fails stays as it was. Only a timeout is shown: the refresh runs by itself.
+    private func reportBalanceFailure(_ token: String, _ error: Error) {
+        print("\(token) balance fetch failed: \(error)")
+        if case WDKError.timeout = error { showToast("\(token) balance: \(describe(error))") }
     }
 
     func refreshBalance() {
@@ -310,53 +328,69 @@ class WalletViewModel: ObservableObject {
 
     // MARK: - Fee Quotes
 
+    /// The quotes in flight. A new request cancels them, and so does closing the wallet.
+    private var feeQuoteTasks: [Task<Void, Never>] = []
+
     func fetchFeeQuotes() {
         guard isWdkInitialized, let wdk = client else { return }
         let session = self.session
         let zeroPadAddress = "0x0000000000000000000000000000000000000000"
         let btcAddr = btcAddress.isEmpty ? "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx" : btcAddress
 
-        Task {
+        feeQuoteTasks.forEach { $0.cancel() }
+
+        let ethQuote = Task {
             do {
                 let ethArgs = try JSONArguments.transaction(to: zeroPadAddress, value: "1000")
-                let ethResult = try await wdk.callMethod(
-                    methodName: "quoteSendTransaction",
-                    network: "sepolia",
-                    accountIndex: 0,
-                    args: ethArgs,
-                    options: nil
-                )
+                let ethResult = try await onOpenWallet(wdk) {
+                    try await wdk.callMethod(
+                        methodName: "quoteSendTransaction",
+                        network: "sepolia",
+                        accountIndex: 0,
+                        args: ethArgs,
+                        options: nil,
+                        timeout: Self.readTimeout
+                    )
+                }
                 guard isCurrent(session) else { return }
                 if let dict = ethResult as? [String: Any], let fee = dict["fee"] {
                     quotedFeeEth = "\(fee)"
                 } else {
                     quotedFeeEth = "\(ethResult)"
                 }
+            } catch is CancellationError {
+                // A newer request replaced this one.
             } catch {
                 print("ETH fee quote failed: \(error)")
             }
         }
 
-        Task {
+        let btcQuote = Task {
             do {
                 let btcArgs = try JSONArguments.transaction(to: btcAddr, value: "1000", confirmationTarget: 1)
-                let btcResult = try await wdk.callMethod(
-                    methodName: "quoteSendTransaction",
-                    network: "bitcoin",
-                    accountIndex: 0,
-                    args: btcArgs,
-                    options: nil
-                )
+                let btcResult = try await onOpenWallet(wdk) {
+                    try await wdk.callMethod(
+                        methodName: "quoteSendTransaction",
+                        network: "bitcoin",
+                        accountIndex: 0,
+                        args: btcArgs,
+                        options: nil,
+                        timeout: Self.readTimeout
+                    )
+                }
                 guard isCurrent(session) else { return }
                 if let dict = btcResult as? [String: Any], let fee = dict["fee"] {
                     quotedFeeBtc = "\(fee)"
                 } else {
                     quotedFeeBtc = "\(btcResult)"
                 }
+            } catch is CancellationError {
+                // A newer request replaced this one.
             } catch {
                 print("BTC fee quote failed: \(error)")
             }
         }
+        feeQuoteTasks = [ethQuote, btcQuote]
     }
 
     // MARK: - Send
@@ -390,6 +424,10 @@ class WalletViewModel: ObservableObject {
             showToast("Please fill in address and amount")
             return
         }
+        guard RecipientAddress.hasValidFormat(address, on: sendNetwork) else {
+            showToast("Not a valid address for \(sendNetworkLabel)")
+            return
+        }
         guard isWdkInitialized, let wdk = client else {
             showToast("Wallet not initialized")
             return
@@ -414,13 +452,16 @@ class WalletViewModel: ObservableObject {
         Task {
             do {
                 let argsJson = try JSONArguments.transaction(to: address, value: valueInSmallestUnit)
-                let result = try await wdk.callMethod(
-                    methodName: "sendTransaction",
-                    network: networkRpc,
-                    accountIndex: 0,
-                    args: argsJson,
-                    options: nil
-                )
+                let result = try await onOpenWallet(wdk, resend: false) {
+                    try await wdk.callMethod(
+                        methodName: "sendTransaction",
+                        network: networkRpc,
+                        accountIndex: 0,
+                        args: argsJson,
+                        options: nil,
+                        timeout: Self.sendTimeout
+                    )
+                }
                 // The transaction was sent either way: only its result is dropped with the old wallet.
                 guard isCurrent(session) else { return }
                 let hash = extractTxHash(from: result)
@@ -429,8 +470,14 @@ class WalletViewModel: ObservableObject {
                 await fetchBalance()
             } catch {
                 guard isCurrent(session) else { return }
-                updateTx(id: txId, status: .failed(error: error.localizedDescription))
-                showToast("Send failed: \(error.localizedDescription)")
+                print("Send failed: \(error)")
+                if Self.mayHaveBeenSent(error) {
+                    updateTx(id: txId, status: .unconfirmed)
+                    showToast("Send not confirmed, \(describe(error)): check the account before sending again")
+                } else {
+                    updateTx(id: txId, status: .failed(error: describe(error)))
+                    showToast("Send failed: \(describe(error))")
+                }
             }
         }
     }
@@ -443,9 +490,8 @@ class WalletViewModel: ObservableObject {
 
     func clearCompletedTransactions() {
         pendingTransactions.removeAll { tx in
-            if case .completed = tx.status { return true }
-            if case .failed = tx.status { return true }
-            return false
+            if case .pending = tx.status { return false }
+            return true
         }
     }
 
@@ -466,13 +512,17 @@ class WalletViewModel: ObservableObject {
             isLoading = true
             statusText = "Signing message..."
             do {
-                let result = try await wdk.callMethod(
-                    methodName: "sign",
-                    network: network,
-                    accountIndex: 0,
-                    args: try JSONArguments.encode(message),
-                    options: nil
-                )
+                let args = try JSONArguments.encode(message)
+                let result = try await onOpenWallet(wdk) {
+                    try await wdk.callMethod(
+                        methodName: "sign",
+                        network: network,
+                        accountIndex: 0,
+                        args: args,
+                        options: nil,
+                        timeout: Self.readTimeout
+                    )
+                }
                 guard isCurrent(session) else { return }
                 // The message or network changed while signing, so this signature is for the old ones.
                 guard signMessage.trimmingCharacters(in: .whitespacesAndNewlines) == message,
@@ -490,7 +540,7 @@ class WalletViewModel: ObservableObject {
                 guard isCurrent(session) else { return }
                 isLoading = false
                 statusText = ""
-                showToast("Sign failed: \(error.localizedDescription)")
+                showFailure("Sign", error)
             }
         }
     }
@@ -513,13 +563,16 @@ class WalletViewModel: ObservableObject {
             statusText = "Verifying signature..."
             do {
                 let argsJson = try JSONArguments.encode([message, signature])
-                let result = try await wdk.callMethod(
-                    methodName: "verify",
-                    network: network,
-                    accountIndex: 0,
-                    args: argsJson,
-                    options: nil
-                )
+                let result = try await onOpenWallet(wdk) {
+                    try await wdk.callMethod(
+                        methodName: "verify",
+                        network: network,
+                        accountIndex: 0,
+                        args: argsJson,
+                        options: nil,
+                        timeout: Self.readTimeout
+                    )
+                }
                 guard isCurrent(session) else { return }
                 if let valid = result as? Bool {
                     verifyResult = valid
@@ -535,7 +588,7 @@ class WalletViewModel: ObservableObject {
                 verifyResult = false
                 isLoading = false
                 statusText = ""
-                showToast("Verify failed: \(error.localizedDescription)")
+                showFailure("Verify", error)
             }
         }
     }
@@ -549,15 +602,14 @@ class WalletViewModel: ObservableObject {
             if let wdk = client {
                 isLoading = true
                 statusText = "Deleting wallet..."
+                // From here on no call opens the wallet again, see `onOpenWallet(_:resend:_:)`.
+                isWdkInitialized = false
                 do {
                     try await wdk.dispose()
-                    if isCurrent(session) { clientFailed = false }
                 } catch {
-                    // A client that cannot dispose may still hold the wallet: drop it, as a reset does.
-                    if isCurrent(session) { resetClient() }
-                    return
+                    // A worklet that cannot dispose may still hold the wallet: stop it.
+                    await wdk.shutdown()
                 }
-                // resetClient() already cleared everything while dispose() was pending.
                 guard isCurrent(session) else { return }
                 isLoading = false
                 statusText = ""
@@ -568,29 +620,97 @@ class WalletViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Reset Client
+    // MARK: - Worklet failures
 
-    /// Recovery for a stuck client: a call that never returns, or a client that throws on every
-    /// call. Nothing is awaited on the old client, because its `dispose()` could hang too. Its
-    /// worklet stays in memory until the app restarts, so the normal flow never calls this.
-    func resetClient() {
-        if let old = client {
-            // Not awaited: wipes the old wallet if the client is only slow.
-            Task { try? await old.dispose() }
+    /// The way out of a call that does not return: stops the worklet, so that every call that
+    /// waits for it throws. The client stays, and its next call starts a new worklet.
+    func cancelPendingCalls() {
+        guard let wdk = client else { return }
+        Task { await wdk.shutdown() }
+    }
+
+    /// Runs `call` on the open wallet. A worklet that stopped is replaced by the core, and the
+    /// new one has no wallet: the wallet is then opened again from the saved encrypted seed and
+    /// `call` runs once more, without a restart of the app.
+    /// - Parameter resend: False for a call that must not run twice. It is then only repeated
+    ///   when the new worklet answered that it has no wallet, which means it did nothing.
+    private func onOpenWallet<T>(
+        _ wdk: WdkCore,
+        resend: Bool = true,
+        _ call: () async throws -> T
+    ) async throws -> T {
+        let session = self.session
+        let reopened = reopenCount
+        do {
+            return try await call()
+        } catch let error as WDKError {
+            guard isCurrent(session), isWdkInitialized else { throw error }
+            switch error {
+            case .worklet(let failure) where failure.code == .wdkManagerInit: break
+            case .workletStopped where resend: break
+            default: throw error
+            }
+            // Another call may have opened the wallet again while this one was failing.
+            if reopened == reopenCount { try await reopenWallet(on: wdk) }
+            return try await call()
         }
-        client = nil
-        clientFailed = false
-        clearWalletState()
-        isLoading = false
-        statusText = ""
-        navigate(to: .welcome)
-        showToast("WDK client reset")
+    }
+
+    /// How many times the wallet was opened again on a new worklet.
+    private var reopenCount = 0
+    private var reopening: Task<Void, Error>?
+
+    /// Opens the wallet on a new worklet, once for all the calls that found it gone: a second
+    /// `initializeWDK` would register the wallets again under the calls that already run.
+    private func reopenWallet(on wdk: WdkCore) async throws {
+        if let reopening { return try await reopening.value }
+        let task = Task { [encryptionKey, encryptedSeed, wdkConfig] in
+            try await wdk.initializeWDK(encryptionKey: encryptionKey, encryptedSeed: encryptedSeed, config: wdkConfig)
+        }
+        reopening = task
+        defer { reopening = nil }
+        try await task.value
+        reopenCount += 1
+    }
+
+    /// Whether a send that threw `error` can still have gone out: no answer came, so nobody
+    /// knows what the worklet did with it.
+    private static func mayHaveBeenSent(_ error: Error) -> Bool {
+        switch error {
+        case WDKError.timeout, WDKError.workletStopped, WDKError.invalidResponse: return true
+        default: return false
+        }
+    }
+
+    /// What to show for an error: its kind, from the name, the reason and the code that the
+    /// core carries, not from its message text. The whole error goes to the console.
+    private func describe(_ error: Error) -> String {
+        switch error {
+        case WDKError.worklet(let failure):
+            // The Bitcoin wallet names its reason; the EVM wallet has the one of ethers in `code`.
+            var reason = failure.reason
+            if reason == nil, case .string(let code)? = failure.details["code"] { reason = code }
+            return "\(failure.name): \(reason ?? failure.code.rawValue)"
+        case WDKError.timeout:
+            return "timed out"
+        case WDKError.workletStopped(let stop):
+            return "the worklet stopped" + (stop.code.map { " (\($0))" } ?? "")
+        case WDKError.invalidResponse:
+            return "unreadable answer"
+        default:
+            return error.localizedDescription
+        }
+    }
+
+    private func showFailure(_ action: String, _ error: Error) {
+        print("\(action) failed: \(error)")
+        showToast("\(action) failed: \(describe(error))")
     }
 
     // MARK: - Helpers
 
-    /// False once a delete or reset has replaced the wallet that was on screen when `session` was
-    /// read. Every async call checks this before it writes its result.
+    /// False once a delete has replaced the wallet that was on screen when `session` was read.
+    /// Every async call checks this before it writes its result.
     private func isCurrent(_ session: Int) -> Bool {
         session == self.session
     }
@@ -603,6 +723,8 @@ class WalletViewModel: ObservableObject {
 
     private func clearWalletState() {
         session += 1
+        feeQuoteTasks.forEach { $0.cancel() }
+        feeQuoteTasks = []
         isRefreshingBalance = false
         isWdkInitialized = false
         encryptionKey = ""
@@ -665,6 +787,11 @@ class WalletViewModel: ObservableObject {
         sendNetwork == .eth ? "Ethereum Sepolia" : "Bitcoin Testnet"
     }
 
+    /// Whether the recipient field holds what can be an address of the selected network.
+    var sendAddressHasValidFormat: Bool {
+        RecipientAddress.hasValidFormat(sendAddress.trimmingCharacters(in: .whitespacesAndNewlines), on: sendNetwork)
+    }
+
     var sendTokenLabel: String {
         sendNetwork == .eth ? "ETH" : "BTC"
     }
@@ -713,11 +840,11 @@ class WalletViewModel: ObservableObject {
 // MARK: - Root View
 
 struct ContentView: View {
-    /// A call still pending after this long is treated as stuck, and the overlay offers a reset.
+    /// A call still pending after this long is treated as stuck, and the overlay offers to cancel it.
     private static let stuckCallDelay: Duration = .seconds(10)
 
     @StateObject private var vm = WalletViewModel()
-    @State private var showReset = false
+    @State private var showCancel = false
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -748,8 +875,8 @@ struct ContentView: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(.white)
                     }
-                    if showReset {
-                        Button("Reset") { vm.resetClient() }
+                    if showCancel {
+                        Button("Cancel") { vm.cancelPendingCalls() }
                             .font(.system(size: 14, weight: .bold))
                             .foregroundColor(.white)
                     }
@@ -759,9 +886,9 @@ struct ContentView: View {
                 .cornerRadius(16)
                 .task {
                     try? await Task.sleep(for: Self.stuckCallDelay)
-                    showReset = !Task.isCancelled
+                    showCancel = !Task.isCancelled
                 }
-                .onDisappear { showReset = false }
+                .onDisappear { showCancel = false }
             }
 
             // Toast overlay

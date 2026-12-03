@@ -43,14 +43,6 @@ struct WelcomeScreen: View {
 
             Spacer()
 
-            // Recovery only, see resetClient().
-            if vm.clientFailed {
-                Button("Reset WDK client") { vm.resetClient() }
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.secondary)
-                    .padding(.bottom, 10)
-            }
-
             Text("Powered by Tether WDK")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.secondary)
@@ -195,6 +187,13 @@ struct HomeScreen: View {
                     .tracking(0.3)
                 Spacer()
                 TestnetBadge()
+                #if DEBUG
+                    // Stops the worklet, to watch the app open the wallet again on a new one.
+                    .onLongPressGesture {
+                        vm.cancelPendingCalls()
+                        vm.showToast("Worklet stopped")
+                    }
+                #endif
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -444,6 +443,11 @@ struct SendScreen: View {
                                 RoundedRectangle(cornerRadius: 10)
                                     .stroke(Color(.separator), lineWidth: 1)
                             )
+                        if !vm.sendAddress.isEmpty, !vm.sendAddressHasValidFormat {
+                            Text("Not a valid address for \(vm.sendNetworkLabel)")
+                                .font(.system(size: 12))
+                                .foregroundColor(.red)
+                        }
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 14)
@@ -498,7 +502,7 @@ struct SendScreen: View {
                     .padding(.top, 16)
 
                     // Send button
-                    PrimaryButton(title: "Send") {
+                    PrimaryButton(title: "Send", disabled: !vm.sendAddressHasValidFormat) {
                         vm.doSend()
                     }
                     .padding(.horizontal, 20)
@@ -546,6 +550,7 @@ struct TxCard: View {
         case .pending: return .orange
         case .completed: return .green
         case .failed: return .red
+        case .unconfirmed: return .orange
         }
     }
 
